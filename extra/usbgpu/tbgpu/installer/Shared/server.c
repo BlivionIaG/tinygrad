@@ -41,7 +41,6 @@ enum {
   CMD_RING_KICK = 20,     // wake the server out of its sleep (no answer)
   RESP_OK = 0, RESP_ERR = 1,
   FEAT_FEATURES = 1u << 0,   // CMD_FEATURES itself
-  FEAT_READ_1SEND = 1u << 1, // an MMIO_READ answer (header + data) leaves in one sendmsg
   FEAT_WC_BAR0 = 1u << 2,    // the dext maps a BAR write-combined for the user-client memory type WC_BAR_TYPE | bar
   FEAT_QOS_SPIN = 1u << 3,   // the serving thread runs at QOS_CLASS_USER_INTERACTIVE and honours TINYGPU_SPIN_US
   FEAT_RING = 1u << 4,       // CMD_RING_SETUP / CMD_RING_KICK
@@ -55,8 +54,6 @@ enum {
 // Features and the fast path (additive: an old server answers (1, 0, 0) to 18, a new one sets resp1 != 0). The client sends its protocol version in arg0.
 //   FEATURES: status 0, resp0 = the IORegistryEntryID of the `tinygpu` service (0 = unknown; a second process can find the very service with
 //     IORegistryEntryIDMatching), resp1 = version << 32 | feature bits. An old server's answer has resp1 = 0: no features, find the service by name.
-//   FEAT_READ_1SEND: the answer to MMIO_READ is the same byte stream as always (a 17-byte response, then the data) but leaves in one sendmsg: one send and
-//     one wake-up less on each side. Needs nothing from the client.
 //   FEAT_WC_BAR0: the dext answered selector 6 (Features) with bit 0: a user client of the dext can map BAR b write-combined with IOConnectMapMemory64
 //     type WC_BAR_TYPE | b (bulk BAR0 stores; BAR2 doorbells and BAR5 registers keep the plain type). Only a process that may open the dext itself can use it.
 //   FEAT_QOS_SPIN: the serving thread runs at QOS_CLASS_USER_INTERACTIVE. TINYGPU_SPIN_US=n (default 0) makes the server poll its socket for n microseconds
@@ -190,27 +187,6 @@ static void send_error(int fd, const char *msg) {
   response_t resp = {.status = RESP_ERR, .resp0 = strlen(msg)};
   send_response(fd, &resp, -1);
   send(fd, msg, strlen(msg), 0);
-}
-
-// the answer of one request and its data in ONE sendmsg (the byte stream is the one a send_response followed by a send makes)
-static int send_response_data(int fd, response_t *resp, const void *data, size_t len) {
-  struct iovec iov[2] = {{resp, sizeof(*resp)}, {(void*)data, len}};
-  struct msghdr msg = {.msg_iov = iov, .msg_iovlen = 2};
-  size_t left = sizeof(*resp) + len;
-  while (left) {
-    ssize_t r = sendmsg(fd, &msg, 0);
-    if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) return -1;
-    left -= r;
-    if (!left) break;
-    size_t skip = r; // a partial send: step over what went out
-    struct iovec *v = msg.msg_iov;
-    while (skip >= v->iov_len) { skip -= v->iov_len; v++; msg.msg_iovlen--; }
-    v->iov_base = (uint8_t*)v->iov_base + skip;
-    v->iov_len -= skip;
-    msg.msg_iov = v;
-  }
-  return 0;
 }
 
 static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
@@ -727,12 +703,13 @@ static void handle_client(int fd) {
       if (validate_bar(req.bar, req.arg0, req.arg1)) { resp.status = 1; break; }
       mmio_copy(g_bulk_buf, (void*)(g_bars[req.bar].addr + req.arg0), req.arg1);
       resp.resp0 = req.arg1;
-      send_response_data(fd, &resp, g_bulk_buf, req.arg1);
+      send_response(fd, &resp, -1);
+      send(fd, g_bulk_buf, req.arg1, 0);
       continue;
 
     case CMD_FEATURES:
       resp.resp0 = g_reg_id;
-      resp.resp1 = (uint64_t)PROTO_VERSION << 32 | FEAT_FEATURES | FEAT_READ_1SEND | FEAT_QOS_SPIN | FEAT_RING | (dext_has_wc() ? FEAT_WC_BAR0 : 0);
+      resp.resp1 = (uint64_t)PROTO_VERSION << 32 | FEAT_FEATURES | FEAT_QOS_SPIN | FEAT_RING | (dext_has_wc() ? FEAT_WC_BAR0 : 0);
       break;
 
     case CMD_RING_SETUP:

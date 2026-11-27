@@ -14,7 +14,7 @@ KR_NO_MEMORY, KR_NO_DEVICE, KR_BAD_ARG, KR_UNSUPPORTED, KR_BUSY = 0xE00002BD, 0x
 HOT_RESET, WARM_RESET, FUNCTION_RESET, TERMINATE = 1, 2, 0x10, 1
 MAGIC, PAGE, MIB = 0x52454C444D410001, 16384, 1 << 20
 FEATURES, RING_SETUP, RING_KICK = 18, 19, 20
-FEAT_FEATURES, FEAT_READ_1SEND, FEAT_WC_BAR0, FEAT_QOS_SPIN, FEAT_RING, PROTO_VERSION = 1, 2, 4, 8, 16, 1
+FEAT_FEATURES, FEAT_WC_BAR0, FEAT_QOS_SPIN, FEAT_RING, PROTO_VERSION = 1, 4, 8, 16, 1
 RING_MAGIC, RING_REQ_HEAD, RING_REQ_TAIL, RING_RSP_HEAD, RING_RSP_TAIL, RING_SRV_STATE = 0x5447524E47000001, 128, 256, 384, 512, 640
 MEMORY_BARRIER = ctypes.CDLL(None).OSMemoryBarrier  # a full dmb: python's own stores and loads are not ordered against another process
 
@@ -27,8 +27,7 @@ def compile_c(args:list[str]) -> bool:
 
 def build(dst:str):
   srcs = [os.path.join(HERE, "mock_iokit.c"), os.path.join(HERE, "mock_main.c")]
-  obj = dst + ".server.o"  # server.c alone is built with mock_sys.h: it counts the sends the server makes
-  if compile_c(["-c", "-include", os.path.join(HERE, "mock_sys.h"), "-o", obj, SERVER_C]) and compile_c(["-o", dst, obj, *srcs]): return
+  if compile_c(["-o", dst, SERVER_C, *srcs]): return
   raise RuntimeError("cannot build server.c with the mock IOKit")
 
 class Client:
@@ -380,7 +379,7 @@ class TestFeatures(ServerCase):
   def test_features_answer(self):
     st, reg, f = self.start().rpc(FEATURES, PROTO_VERSION)
     self.assertEqual((st, reg, f >> 32), (0, 0x100000a5c, 1))
-    self.assertEqual(f & 0xFFFFFFFF, FEAT_FEATURES | FEAT_READ_1SEND | FEAT_WC_BAR0 | FEAT_QOS_SPIN | FEAT_RING)
+    self.assertEqual(f & 0xFFFFFFFF, FEAT_FEATURES | FEAT_WC_BAR0 | FEAT_QOS_SPIN | FEAT_RING)
 
   def test_features_registry_id_unknown(self):
     self.assertEqual(self.start(MOCK_REG_ID="0").rpc(FEATURES, PROTO_VERSION)[1], 0)
@@ -388,7 +387,7 @@ class TestFeatures(ServerCase):
   def test_features_without_wc_in_the_dext(self):
     for env in ({"MOCK_NO_WC": "1"}, {"MOCK_OLD_DEXT": "1"}):  # a dext that does not know selector 6
       st, _, f = self.start(**env).rpc(FEATURES, PROTO_VERSION)
-      self.assertEqual((st, f & 0xFFFFFFFF), (0, FEAT_FEATURES | FEAT_READ_1SEND | FEAT_QOS_SPIN | FEAT_RING))
+      self.assertEqual((st, f & 0xFFFFFFFF), (0, FEAT_FEATURES | FEAT_QOS_SPIN | FEAT_RING))
 
   def test_old_server_answer_means_no_features(self):  # what the client sees from a server that predates 18 (and what a command it does not know gets)
     self.assertEqual(self.start().rpc(99), (1, 0, 0))
@@ -400,16 +399,7 @@ class TestFeatures(ServerCase):
     self.write(c, 0, 0x40, b"\x01\x02\x03\x04")
     self.assertEqual(self.mmio(c, 0, 0x40, 4), b"\x01\x02\x03\x04")
 
-  def test_read_answer_is_one_send(self):
-    c = self.start()
-    c.rpc(MAP_BAR, bar=2)
-    self.write(c, 2, 0, bytes(range(256)))
-    before = c.rpc(CFG_READ, 0xF00C, 4)[1]
-    self.assertEqual(self.mmio(c, 2, 0, 256), bytes(range(256)))
-    after = c.rpc(CFG_READ, 0xF00C, 4)[1]
-    self.assertEqual(after - before, 2)  # the read's answer and the answer of the first CFG_READ: the header and the data went in one sendmsg
-
-  def test_big_read_survives_partial_sends(self):
+  def test_big_read_roundtrip(self):
     c = self.start()
     c.rpc(MAP_BAR, bar=0)
     pattern = bytes((i * 7) & 0xFF for i in range(1 << 20))
