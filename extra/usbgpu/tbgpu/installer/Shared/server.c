@@ -118,6 +118,9 @@ typedef struct { uint8_t status; uint64_t resp0, resp1; } __attribute__((packed)
 #define KR_UNSUPPORTED  0xE00002C7u   // kIOReturnUnsupported
 #define KR_BUSY         0xE00002D5u   // kIOReturnBusy
 #define RING_MAGIC 0x5447524E47000001ull // "TGRNG", version 1
+#define RING_SPIN_NS 200000ull           // how long the server polls the ring after the last request before it sleeps
+#define RING_STALL_NS 30000000000ull     // how long it waits for a client that does not move a ring word
+#define RING_READ_CHUNK (64 << 10)       // publish progress during slow BAR reads, not only after the whole payload
 #define RELEASE_MAGIC 0x52454C444D410001ull // the dext appends (RELEASE_MAGIC, slot) to its address table when it has ReleaseDMA
 #define MAX_REGISTRY_HOPS 32          // parents followed from the tinygpu service when looking for bridge dexts
 #define BRIDGE_DEXT_NAME "tinygpubridge"
@@ -144,6 +147,16 @@ static void recvall(int fd, void *buf, size_t len) {
   }
 }
 
+static int send_all(int fd, const void *buf, size_t len) {
+  for (size_t off = 0; off < len; ) {
+    ssize_t r = send(fd, (const uint8_t*)buf + off, len - off, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return -1;
+    off += r;
+  }
+  return 0;
+}
+
 // MMIO requires 32-bit aligned volatile accesses
 static void mmio_copy(void *dst, void *src, size_t len) {
   volatile uint32_t *d = dst, *s = src;
@@ -157,12 +170,17 @@ static int recv_request(int fd, request_t *req, int *out_fd) {
   struct iovec iov = {req, sizeof(*req)};
   struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = cmsgbuf, .msg_controllen = sizeof(cmsgbuf)};
   *out_fd = -1;
-  ssize_t r = recvmsg(fd, &msg, 0);
+  ssize_t r;
+  while ((r = recvmsg(fd, &msg, 0)) < 0 && errno == EINTR);
   if (r <= 0) return -1;
-  for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c))
-    if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) memcpy(out_fd, CMSG_DATA(c), sizeof(int));
+  for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+    if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS || c->cmsg_len < CMSG_LEN(sizeof(int))) continue;
+    if (*out_fd >= 0) close(*out_fd);
+    memcpy(out_fd, CMSG_DATA(c), sizeof(int));
+  }
   for (size_t off = r; off < sizeof(*req); off += r) { // a short read of the header
     r = recv(fd, (uint8_t*)req + off, sizeof(*req) - off, 0);
+    if (r < 0 && errno == EINTR) { r = 0; continue; }
     if (r <= 0) { if (*out_fd >= 0) close(*out_fd); *out_fd = -1; return -1; }
   }
   return 0;
@@ -181,6 +199,27 @@ static int send_response(int fd, response_t *resp, int send_fd) {
     memcpy(CMSG_DATA(cmsg), &send_fd, sizeof(int));
   }
   return sendmsg(fd, &msg, 0) > 0 ? 0 : -1;
+}
+
+static int send_response_data(int fd, response_t *resp, const void *data, size_t len) {
+  struct iovec iov[2] = {{resp, sizeof(*resp)}, {(void*)data, len}};
+  struct msghdr msg = {.msg_iov = iov, .msg_iovlen = len ? 2 : 1};
+  while (msg.msg_iovlen) {
+    ssize_t n = sendmsg(fd, &msg, 0);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return -1;
+    size_t sent = n;
+    while (msg.msg_iovlen && sent >= msg.msg_iov->iov_len) {
+      sent -= msg.msg_iov->iov_len;
+      msg.msg_iov++;
+      msg.msg_iovlen--;
+    }
+    if (msg.msg_iovlen) {
+      msg.msg_iov->iov_base = (uint8_t*)msg.msg_iov->iov_base + sent;
+      msg.msg_iov->iov_len -= sent;
+    }
+  }
+  return 0;
 }
 
 static void send_error(int fd, const char *msg) {
@@ -312,7 +351,10 @@ fail:
 // DMA map [off, off + size) of a client's shm object: nothing is written into it, the address table goes to the client in the response
 static int map_fd(int cfd, uint64_t off, uint64_t size, response_t *resp, uint64_t *tab, uint32_t *nseg) { // tab: 1 + 2 * MAX_SEGMENTS words
   int idx = free_slot();
-  if (cfd < 0 || idx < 0 || !size || (off | size) % MAP_FD_ALIGN) return -1;
+  struct stat st;
+  if (cfd < 0 || idx < 0 || !size || (off | size) % MAP_FD_ALIGN || off > INT64_MAX || size > INT64_MAX - off) return -1;
+  // a mapping past the end of the object would fault on first touch, in the server or in the DMA engine
+  if (fstat(cfd, &st) || st.st_size < 0 || off + size > (uint64_t)st.st_size) return -1;
   void *ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, cfd, off);
   if (ptr == MAP_FAILED) return -1;
 
@@ -320,11 +362,11 @@ static int map_fd(int cfd, uint64_t off, uint64_t size, response_t *resp, uint64
   size_t out_sz = sizeof(paddr_buf);
   if (IOConnectCallStructMethod(g_conn, 3, ptr, size, paddr_buf, &out_sz) != KERN_SUCCESS) { munmap(ptr, size); return -1; }
   int64_t dext_slot = table_dext_slot((uint64_t*)paddr_buf, out_sz / 8, nseg);
-  if (*nseg > MAX_SEGMENTS) *nseg = MAX_SEGMENTS;
+  g_sysmem[idx] = (typeof(g_sysmem[idx])){.addr = (mach_vm_address_t)ptr, .size = size, .live = 1, .shm_fd = -1, .dext_slot = dext_slot};
+  if (*nseg > MAX_SEGMENTS) return -1; // not what the dext answers; the block stays live (released at disconnect), no table that stops short of the memory goes out
   tab[0] = *nseg;
   memcpy(tab + 1, paddr_buf, *nseg * 16);
 
-  g_sysmem[idx] = (typeof(g_sysmem[idx])){.addr = (mach_vm_address_t)ptr, .size = size, .live = 1, .shm_fd = -1, .dext_slot = dext_slot};
   *resp = (response_t){.resp0 = size, .resp1 = idx};
   return 0;
 }
@@ -410,8 +452,8 @@ static void end_link_reset(void) {
   if (__atomic_load_n(&g_exit_pending, __ATOMIC_SEQ_CST)) _exit(0);
 }
 
-static int validate_bar(uint8_t bar, uint64_t off, uint64_t sz) {
-  return (bar < MAX_BARS && g_bars[bar].addr && off + sz <= g_bars[bar].size && sz <= BULK_BUF_SIZE) ? 0 : -1;
+static int validate_bar(uint32_t bar, uint64_t off, uint64_t sz) { // off and sz come from the client: off + sz must not wrap
+  return (bar < MAX_BARS && g_bars[bar].addr && sz <= g_bars[bar].size && off <= g_bars[bar].size - sz && sz <= BULK_BUF_SIZE) ? 0 : -1;
 }
 
 // the commands whose answer is one response and nothing else, no fd: the same on the socket and on the ring. 1 if cmd is one of them.
@@ -443,6 +485,8 @@ static struct {
   uint64_t rq_tail, rs_head;      // our own copies of the words only this side writes
   uint64_t spin_ns;               // how long the server polls the ring after the last request before it sleeps
 } g_ring;
+
+typedef struct { unsigned spins; uint64_t since; } ring_wait_t; // one wait for the client to move a word (since = 0: it has not started)
 
 #define RING_U64(off) ((uint64_t*)(g_ring.base + (off)))
 static inline uint64_t ring_load(size_t off) { return __atomic_load_n(RING_U64(off), __ATOMIC_ACQUIRE); }
@@ -501,12 +545,14 @@ static int peer_gone(int fd) {
   return r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR);
 }
 
-// one step of waiting for the client to move a ring word: spin, look at the socket now and then, sleep a little once it takes long. -1: the client is gone.
-static int ring_stall(int fd, unsigned *spins) {
+// one step of waiting for the client to move a ring word: spin, look at the socket and the clock now and then, sleep a little once it takes long.
+// -1: the client is gone or has not moved anything for RING_STALL_NS.
+static int ring_stall(int fd, ring_wait_t *w) {
   cpu_relax();
-  if (++*spins & 1023) return 0;
-  if (peer_gone(fd)) return -1;
-  if (*spins > 8192) usleep(20);
+  if (!w->since) w->since = now_ns();
+  if (++w->spins & 1023) return 0;
+  if (peer_gone(fd) || now_ns() - w->since > RING_STALL_NS) return -1;
+  if (w->spins > 8192) usleep(20);
   return 0;
 }
 
@@ -522,13 +568,13 @@ static void ring_pull(void *dst, size_t n) {
 // n bytes that may still be on their way (a payload longer than the ring arrives while it is consumed)
 static int ring_pull_wait(int fd, void *dst, size_t n) {
   uint8_t *d = dst;
-  unsigned spins = 0;
+  ring_wait_t w = {0};
   while (n) {
     uint64_t avail = ring_avail();
     if (avail > g_ring.req_cap) return -1;
-    if (!avail) { if (ring_stall(fd, &spins)) return -1; continue; }
+    if (!avail) { if (ring_stall(fd, &w)) return -1; continue; }
     size_t k = avail < n ? (size_t)avail : n;
-    ring_pull(d, k); d += k; n -= k; spins = 0;
+    ring_pull(d, k); d += k; n -= k; w = (ring_wait_t){0};
   }
   return 0;
 }
@@ -538,7 +584,7 @@ static int ring_push(int fd, const void *a, size_t na, const void *b, size_t nb)
   const uint8_t *p[2] = {a, b};
   size_t n[2] = {na, nb};
   uint64_t h = g_ring.rs_head, cap = g_ring.rsp_cap;
-  unsigned spins = 0;
+  ring_wait_t w = {0};
   for (int i = 0; i < 2; i++) {
     while (n[i]) {
       uint64_t used = h - ring_load(RING_RSP_TAIL);
@@ -546,14 +592,14 @@ static int ring_push(int fd, const void *a, size_t na, const void *b, size_t nb)
       uint64_t space = cap - used;
       if (!space) {
         if (h != g_ring.rs_head) { g_ring.rs_head = h; ring_store(RING_RSP_HEAD, h); } // show what is there so the client can read it and make room
-        if (ring_stall(fd, &spins)) return -1;
+        if (ring_stall(fd, &w)) return -1;
         continue;
       }
       size_t k = space < n[i] ? (size_t)space : n[i];
       uint64_t pos = h & (cap - 1), first = cap - pos < k ? cap - pos : k;
       memcpy(g_ring.rsp + pos, p[i], first);
       memcpy(g_ring.rsp, p[i] + first, k - first);
-      h += k; p[i] += k; n[i] -= k; spins = 0;
+      h += k; p[i] += k; n[i] -= k; w = (ring_wait_t){0};
     }
   }
   g_ring.rs_head = h;
@@ -566,15 +612,21 @@ static int ring_handle(int fd, const request_t *req) {
   response_t resp = {0};
   switch (req->cmd) {
   case CMD_MMIO_WRITE:
-    if (req->arg1 > BULK_BUF_SIZE) return -1;
+    if (req->arg1 > BULK_BUF_SIZE) return -1; // nothing that follows can be told from the next request
     if (ring_pull_wait(fd, g_bulk_buf, req->arg1)) return -1;
     if (!validate_bar(req->bar, req->arg0, req->arg1)) mmio_copy((void*)(g_bars[req->bar].addr + req->arg0), g_bulk_buf, req->arg1);
     return 0; // posted: no answer
   case CMD_MMIO_READ:
     if (validate_bar(req->bar, req->arg0, req->arg1)) { resp.status = 1; break; }
-    mmio_copy(g_bulk_buf, (void*)(g_bars[req->bar].addr + req->arg0), req->arg1);
     resp.resp0 = req->arg1;
-    return ring_push(fd, &resp, sizeof(resp), g_bulk_buf, req->arg1);
+    if (ring_push(fd, &resp, sizeof(resp), NULL, 0)) return -1;
+    for (uint64_t off = 0; off < req->arg1; ) {
+      size_t n = req->arg1 - off < RING_READ_CHUNK ? req->arg1 - off : RING_READ_CHUNK;
+      mmio_copy(g_bulk_buf, (void*)(g_bars[req->bar].addr + req->arg0 + off), n);
+      if (ring_push(fd, g_bulk_buf, n, NULL, 0)) return -1;
+      off += n;
+    }
+    return 0;
   default:
     if (!simple_cmd(req, &resp)) resp.status = 1; // everything that needs the socket (fds, DMA, reset link, features) is refused here, like an unknown command
   }
@@ -586,7 +638,7 @@ static int ring_drain(int fd) {
   int n = 0;
   for (;;) {
     uint64_t avail = ring_avail();
-    if (avail > g_ring.req_cap) return -1; // the head is not a count the client could have written (more than a ring ahead of the tail): a broken client, drop it
+    if (avail > g_ring.req_cap) return -1; // the head is not a count the client could have written (more than a ring ahead of the tail, or behind it): a broken client, drop it
     if (avail < sizeof(request_t)) break;
     request_t req;
     ring_pull(&req, sizeof(req));
@@ -594,6 +646,13 @@ static int ring_drain(int fd) {
     n++;
   }
   return n;
+}
+
+// a CMD_RING_KICK only wakes the server out of its sleep: it is dropped (with an fd someone attached to it)
+static int dropped_kick(const request_t *req, int *req_fd) {
+  if (req->cmd != CMD_RING_KICK) return 0;
+  if (*req_fd >= 0) { close(*req_fd); *req_fd = -1; }
+  return 1;
 }
 
 // Ring mode replaces the blocking recvmsg of the loop: serve the ring, poll it for g_ring.spin_ns after the last request, then announce the sleep (srv_state = 1)
@@ -604,16 +663,15 @@ static int ring_service(int fd, request_t *req, int *req_fd) {
   for (;;) {
     int n = ring_drain(fd);
     if (n < 0) return -1;
-    if (n > 0) since = now_ns();
+    if (n > 0) { since = now_ns(); continue; } // busy: the socket is looked at once the ring is empty, a request on it is served after the ring entries before it
     char b;
     ssize_t r = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
     if (r == 0 || (r < 0 && errno != EAGAIN && errno != EINTR)) { ring_drain(fd); return -1; }
     if (r > 0) { // a kick or a request: the ring entries published before it are behind us
       if (ring_drain(fd) < 0 || recv_request(fd, req, req_fd)) return -1;
-      if (req->cmd == CMD_RING_KICK) continue;
+      if (dropped_kick(req, req_fd)) continue;
       return 0;
     }
-    if (n > 0) continue;
     for (int k = 0; k < 64 && !ring_avail(); k++) cpu_relax();
     if (ring_avail() || now_ns() - since < g_ring.spin_ns) continue;
     __atomic_store_n(RING_U64(RING_SRV_STATE), 1, __ATOMIC_SEQ_CST); // Dekker: announce the sleep, fence, look once more
@@ -622,7 +680,7 @@ static int ring_service(int fd, request_t *req, int *req_fd) {
     int rr = recv_request(fd, req, req_fd);
     __atomic_store_n(RING_U64(RING_SRV_STATE), 0, __ATOMIC_SEQ_CST);
     if (rr) { ring_drain(fd); return -1; }
-    if (req->cmd == CMD_RING_KICK) continue;
+    if (dropped_kick(req, req_fd)) continue;
     if (ring_drain(fd) < 0) return -1;
     return 0;
   }
@@ -647,6 +705,8 @@ static void handle_client(int fd) {
   int bufsize = BULK_BUF_SIZE;
   setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize));
   setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufsize, sizeof(bufsize));
+  int no_sigpipe = 1;
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
   printf("client connected\n");
 
   g_conn = open_tinygpu();
@@ -687,9 +747,8 @@ static void handle_client(int fd) {
       uint32_t nseg = 0;
       resp.status = map_fd(req_fd, req.arg0, req.arg1, &resp, tab, &nseg) ? 1 : 0;
       if (req_fd >= 0) close(req_fd); // the mapping keeps the object, the client keeps its own descriptor
-      if (resp.status) { send_response(fd, &resp, -1); continue; }
-      send_response(fd, &resp, -1);
-      send(fd, tab, 8 + nseg * 16, 0); // nseg, then the (address, length) pairs
+      if (resp.status) { send_response_data(fd, &resp, NULL, 0); continue; }
+      if (send_response_data(fd, &resp, tab, 8 + nseg * 16)) goto disconnected; // nseg, then the (address, length) pairs
       continue;
     }
 
@@ -703,8 +762,7 @@ static void handle_client(int fd) {
       if (validate_bar(req.bar, req.arg0, req.arg1)) { resp.status = 1; break; }
       mmio_copy(g_bulk_buf, (void*)(g_bars[req.bar].addr + req.arg0), req.arg1);
       resp.resp0 = req.arg1;
-      send_response(fd, &resp, -1);
-      send(fd, g_bulk_buf, req.arg1, 0);
+      if (send_response_data(fd, &resp, g_bulk_buf, req.arg1)) goto disconnected;
       continue;
 
     case CMD_FEATURES:
@@ -716,6 +774,9 @@ static void handle_client(int fd) {
       resp.status = ring_setup(req.arg0, req_fd, &resp) ? 1 : 0;
       req_fd = -1; // ring_setup closed it
       break;
+
+    case CMD_RING_KICK: // a wake-up that outlived its sleep: no answer
+      continue;
 
     case CMD_MMIO_WRITE:
       recvall(fd, g_bulk_buf, req.arg1);
@@ -729,6 +790,7 @@ static void handle_client(int fd) {
     send_response(fd, &resp, -1);
   }
 
+disconnected:
   printf("client disconnected\n");
   cleanup();
 }
