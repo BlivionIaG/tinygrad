@@ -421,6 +421,32 @@ class TestFeatures(ServerCase):
     self.assertEqual(c2.rpc(MAP_BAR, bar=0)[0], 0)
     self.assertEqual(c2.rpc(CFG_READ, 0, 2)[1], 0x1002)
 
+class TestHardening(ServerCase):
+  def test_unaligned_mmio_is_rejected(self):
+    c = self.start()
+    self.assertEqual(c.rpc(MAP_BAR, bar=0)[0], 0)
+    c.s.sendall(struct.pack(REQ, MMIO_WRITE, 0, 0, 0x20, 8, 0) + b"ABCDEFGH")
+    c.s.sendall(struct.pack(REQ, MMIO_READ, 0, 0, 0x20, 8, 0))
+    self.assertEqual(struct.unpack(RESP, c.recvall(17)), (0, 8, 0))
+    self.assertEqual(c.recvall(8), b"ABCDEFGH")
+    # unaligned read is refused without data; an unaligned posted write is drained and ignored
+    c.s.sendall(struct.pack(REQ, MMIO_WRITE, 0, 0, 0x22, 4, 0) + b"wxyz")
+    c.s.sendall(struct.pack(REQ, MMIO_READ, 0, 0, 0x22, 4, 0))
+    self.assertEqual(struct.unpack(RESP, c.recvall(17)), (1, 0, 0))
+    c.s.sendall(struct.pack(REQ, MMIO_READ, 0, 0, 0x20, 8, 0))
+    self.assertEqual(struct.unpack(RESP, c.recvall(17)), (0, 8, 0))
+    self.assertEqual(c.recvall(8), b"ABCDEFGH")
+
+  def test_oversized_mmio_write_drops_the_connection(self):
+    c = self.start()
+    self.assertEqual(c.rpc(MAP_BAR, bar=0)[0], 0)
+    c.s.sendall(struct.pack(REQ, MMIO_WRITE, 0, 0, 0, (64 << 20) + 4, 0))
+    self.assertEqual(c.s.recv(1), b"")
+    replacement = Client(self.path)
+    self.addCleanup(replacement.close)
+    self.assertEqual(replacement.rpc(MAP_BAR, bar=0)[0], 0)
+    self.assertEqual(replacement.rpc(CFG_READ, 0, 2)[1], 0x1002)
+
 class Ring:
   """A ring client in Python (the C one, ring_stress.c, is the strict one: atomics and a real CAS). `size` / `magic` / `version` / `req_cap` can be wrong on purpose."""
   HDR = 16384

@@ -71,7 +71,10 @@ kern_return_t TinyGPUDriver::Start_Impl(IOService* in_provider)
 
 kern_return_t TinyGPUDriver::Stop_Impl(IOService* in_provider)
 {
-	ivars->pci->Close(this, 0);
+	if (ivars && ivars->pci) {
+		ivars->pci->Close(this, 0);
+		ivars->pci = nullptr;
+	}
 	return 0;
 }
 
@@ -173,7 +176,7 @@ kern_return_t TinyGPUDriver::CfgRead(uint32_t off, uint32_t size, uint32_t* outV
 	uint32_t v32 = 0;
 	ivars->pci->ConfigurationRead32(off, &v32);
 	*outVal = v32;
-  }
+  } else return kIOReturnBadArgument;
   return 0;
 }
 
@@ -183,6 +186,7 @@ kern_return_t TinyGPUDriver::CfgWrite(uint32_t off, uint32_t size, uint32_t val)
   if (size == 1) ivars->pci->ConfigurationWrite8 (off, (uint8_t)val);
   else if (size == 2) ivars->pci->ConfigurationWrite16(off, (uint16_t)val);
   else if (size == 4) ivars->pci->ConfigurationWrite32(off, (uint32_t)val);
+  else return kIOReturnBadArgument;
   return 0;
 }
 

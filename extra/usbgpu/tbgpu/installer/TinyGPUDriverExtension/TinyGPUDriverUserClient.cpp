@@ -116,8 +116,6 @@ kern_return_t TinyGPUDriverUserClient::ExternalMethod(uint64_t selector, IOUserC
 {
 	kern_return_t err = 0;
 
-	os_log(OS_LOG_DEFAULT, "tinygpu: rpc (%llu) in:%d, out:%d", selector, args->scalarInputCount, args->scalarOutputCount);
-
 	if (selector == TinyGPURPC::ReadCfg) {
 		if (args->scalarInputCount != 2 or args->scalarOutputCount < 1) return kIOReturnBadArgument;
 
@@ -126,7 +124,6 @@ kern_return_t TinyGPUDriverUserClient::ExternalMethod(uint64_t selector, IOUserC
 
 		uint32_t val = 0;
 		err = ivars->provider->CfgRead(off, size, &val);
-		os_log(OS_LOG_DEFAULT, "tinygpu: read cfg off:%x sz:%d, val:%x", off, size, val);
 
 		if (!err) {
 			args->scalarOutput[0] = val;
@@ -140,7 +137,6 @@ kern_return_t TinyGPUDriverUserClient::ExternalMethod(uint64_t selector, IOUserC
 		uint32_t size = uint32_t(args->scalarInput[1]);
 		uint32_t val = uint32_t(args->scalarInput[2]);
 
-		os_log(OS_LOG_DEFAULT, "tinygpu: wr cfg off:%x sz:%d, val:%x", off, size, val);
 		return ivars->provider->CfgWrite(off, size, val);
 	} else if (selector == TinyGPURPC::Reset) {
 		os_log(OS_LOG_DEFAULT, "tinygpu: reset");
@@ -151,11 +147,16 @@ kern_return_t TinyGPUDriverUserClient::ExternalMethod(uint64_t selector, IOUserC
 			os_log(OS_LOG_DEFAULT, "tinygpu: PrepareDMA requires buffers >= 4097 bytes");
 			return kIOReturnBadArgument;
 		}
-		size_t slot = 0;
-		if (ivars->findDMASlot(&slot)) return kIOReturnNoMemory;
-
+		uint64_t outLen = 0;
+		args->structureOutputDescriptor->GetLength(&outLen);
 		uint64_t size = 0;
 		args->structureInputDescriptor->GetLength(&size);
+		if (size < 4097 or outLen < 4097) {
+			os_log(OS_LOG_DEFAULT, "tinygpu: PrepareDMA requires buffers >= 4097 bytes");
+			return kIOReturnBadArgument;
+		}
+		size_t slot = 0;
+		if (ivars->findDMASlot(&slot)) return kIOReturnNoMemory;
 
 		IODMACommand* dmaCmd = nullptr;
 		IOAddressSegment segments[32];
@@ -164,9 +165,21 @@ kern_return_t TinyGPUDriverUserClient::ExternalMethod(uint64_t selector, IOUserC
 		if (err) return err;
 
 		// write physical addresses to output: [addr0, len0, addr1, len1, ..., 0, 0]
+		if (outLen < (size_t)(segCount * 2 + 4) * sizeof(uint64_t)) {
+			os_log(OS_LOG_DEFAULT, "tinygpu: output buffer too small (%llu bytes)", outLen);
+			dmaCmd->CompleteDMA(kIODMACommandCompleteDMANoOptions);
+			dmaCmd->release();
+			return kIOReturnBadArgument;
+		}
 		IOMemoryMap* outMap = nullptr;
 		err = args->structureOutputDescriptor->CreateMapping(0, 0, 0, 0, 0, &outMap);
-		if (err || !outMap) { os_log(OS_LOG_DEFAULT, "tinygpu: output map failed err=%d", err); dmaCmd->release(); return err; }
+		if (err || !outMap) {
+			kern_return_t mapErr = err ? err : kIOReturnNoMemory;
+			os_log(OS_LOG_DEFAULT, "tinygpu: output map failed err=%d", mapErr);
+			dmaCmd->CompleteDMA(kIODMACommandCompleteDMANoOptions);
+			dmaCmd->release();
+			return mapErr;
+		}
 
 		uint64_t* out = (uint64_t*)outMap->GetAddress();
 		for (uint32_t i = 0; i < segCount; i++) { out[i * 2] = segments[i].address; out[i * 2 + 1] = segments[i].length; }
